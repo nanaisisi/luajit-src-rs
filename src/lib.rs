@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -195,36 +196,46 @@ impl Build {
         }
 
         // Find ar
-        if env::var_os("TARGET_AR").is_none() {
-            let mut ar = if bindir.join(format!("{prefix}ar")).is_file() {
-                bindir.join(format!("{prefix}ar")).into_os_string()
-            } else if compiler.is_like_clang() && bindir.join("llvm-ar").is_file() {
-                bindir.join("llvm-ar").into_os_string()
-            } else if compiler.is_like_gnu() && bindir.join("ar").is_file() {
-                bindir.join("ar").into_os_string()
-            } else if let Ok(ar) = which::which(format!("{prefix}ar")) {
-                ar.into_os_string()
-            } else {
-                panic!("cannot find {prefix}ar")
-            };
-            ar.push(" rcus");
-            make.env("TARGET_AR", ar);
-        }
+        let ar = if let Some(target_ar) = env::var_os("TARGET_AR") {
+            format_target_ar(&target_ar)
+        } else {
+            let tool = find_tool_in_bindir(bindir, &format!("{prefix}ar"))
+                .or_else(|| {
+                    compiler
+                        .is_like_clang()
+                        .then(|| find_tool_in_bindir(bindir, "llvm-ar"))
+                        .flatten()
+                })
+                .or_else(|| {
+                    compiler
+                        .is_like_gnu()
+                        .then(|| find_tool_in_bindir(bindir, "ar"))
+                        .flatten()
+                })
+                .or_else(|| which::which(format!("{prefix}ar")).ok())
+                .unwrap_or_else(|| panic!("cannot find {prefix}ar"));
+            format_target_ar(tool.as_os_str())
+        };
+        make.env("TARGET_AR", ar);
 
         // Find strip
         if env::var_os("TARGET_STRIP").is_none() {
-            let strip = if bindir.join(format!("{prefix}strip")).is_file() {
-                bindir.join(format!("{prefix}strip"))
-            } else if compiler.is_like_clang() && bindir.join("llvm-strip").is_file() {
-                bindir.join("llvm-strip")
-            } else if compiler.is_like_gnu() && bindir.join("strip").is_file() {
-                bindir.join("strip")
-            } else if let Ok(strip) = which::which(format!("{prefix}strip")) {
-                strip
-            } else {
-                panic!("cannot find {prefix}strip")
-            };
-            make.env("TARGET_STRIP", strip);
+            let strip = find_tool_in_bindir(bindir, &format!("{prefix}strip"))
+                .or_else(|| {
+                    compiler
+                        .is_like_clang()
+                        .then(|| find_tool_in_bindir(bindir, "llvm-strip"))
+                        .flatten()
+                })
+                .or_else(|| {
+                    compiler
+                        .is_like_gnu()
+                        .then(|| find_tool_in_bindir(bindir, "strip"))
+                        .flatten()
+                })
+                .or_else(|| which::which(format!("{prefix}strip")).ok())
+                .unwrap_or_else(|| panic!("cannot find {prefix}strip"));
+            make.env("TARGET_STRIP", normalize_make_path(&strip));
         }
 
         let mut xcflags = vec!["-fPIC"];
@@ -397,5 +408,81 @@ trait ErrorContext<T> {
 impl<T, E: Error> ErrorContext<T> for Result<T, E> {
     fn context<D: Display>(self, f: impl FnOnce() -> D) -> Result<T, DynError> {
         self.map_err(|e| format!("{}: {e}", f()).into())
+    }
+}
+
+fn find_tool_in_bindir(bindir: &Path, name: &str) -> Option<PathBuf> {
+    let suffix = env::consts::EXE_SUFFIX;
+    if !suffix.is_empty() && !name.ends_with(suffix) {
+        let with_suffix = bindir.join(format!("{name}{suffix}"));
+        if with_suffix.is_file() {
+            return Some(with_suffix);
+        }
+    }
+    let plain = bindir.join(name);
+    if plain.is_file() {
+        return Some(plain);
+    }
+    None
+}
+
+fn normalize_make_path(path: &Path) -> OsString {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            return OsString::from(s.replace('\\', "/"));
+        }
+    }
+    path.as_os_str().to_os_string()
+}
+
+fn format_target_ar(raw: &OsStr) -> OsString {
+    let path = Path::new(raw);
+    let trimmed = raw.to_string_lossy();
+    let has_args = !path.is_file() && trimmed.split_whitespace().count() > 1;
+    if has_args {
+        return raw.to_os_string();
+    }
+    let mut ar = normalize_make_path(path);
+    ar.push(" rcus");
+    ar
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_target_ar_appends_rcus_to_plain_binary() {
+        let plain = OsStr::new("llvm-ar");
+        assert_eq!(format_target_ar(plain), OsString::from("llvm-ar rcus"));
+
+        let already_flagged = OsStr::new("llvm-ar rcus");
+        assert_eq!(
+            format_target_ar(already_flagged),
+            OsString::from("llvm-ar rcus")
+        );
+
+        let custom_flags = OsStr::new("/usr/bin/ar crs");
+        assert_eq!(
+            format_target_ar(custom_flags),
+            OsString::from("/usr/bin/ar crs")
+        );
+    }
+
+    #[test]
+    fn test_find_tool_in_bindir_respects_exe_suffix() {
+        let tmp = env::temp_dir().join(format!("luajit_src_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let expected_name = format!("llvm-strip{}", env::consts::EXE_SUFFIX);
+        let expected_path = tmp.join(&expected_name);
+        fs::write(&expected_path, b"").unwrap();
+
+        let found = find_tool_in_bindir(&tmp, "llvm-strip");
+        assert_eq!(found.as_deref(), Some(expected_path.as_path()));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
