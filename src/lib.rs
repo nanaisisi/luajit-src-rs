@@ -165,10 +165,39 @@ impl Build {
         }
 
         let target_pointer_width = env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap();
-        if target_pointer_width == "32" && env::var_os("HOST_CC").is_none() {
-            // 32-bit cross-compilation?
-            let host_cc = cc::Build::new().target(host).get_compiler();
-            make.env("HOST_CC", format!("{} -m32", host_cc.path().display()));
+        if env::var_os("HOST_CC").is_none() {
+            if target_pointer_width == "32" {
+                // 32-bit cross-compilation?
+                let host_cc = cc::Build::new().target(host).get_compiler();
+                make.env("HOST_CC", format!("{} -m32", host_cc.path().display()));
+            } else if host.contains("windows")
+                && host.contains("msvc")
+                && which::which("gcc").is_err()
+                && which::which("clang").is_ok()
+            {
+                // Avoid Makefile's default `HOST_CC = cc` failing on Windows MSVC hosts without MinGW.
+                make.env("HOST_CC", "clang");
+            }
+        }
+
+        if host.contains("windows") {
+            if env::var_os("HOST_SYS").is_none() {
+                make.env("HOST_SYS", "Windows");
+            }
+            if env::var_os("HOST_MSYS").is_none() && which::which("sh").is_ok() {
+                make.env("HOST_MSYS", "mingw");
+            }
+            if host.contains("msvc") {
+                if env::var_os("MINILUA_LIBS").is_none() {
+                    make.env("MINILUA_LIBS", "");
+                }
+                if env::var_os("HOST_CFLAGS").is_none() {
+                    make.env("HOST_CFLAGS", "-D_CRT_SECURE_NO_WARNINGS");
+                }
+            }
+            if target.contains("android") && env::var_os("TARGET_TESTUNWIND").is_none() {
+                make.env("TARGET_TESTUNWIND", "E");
+            }
         }
 
         // Infer ar/ranlib tools from cross compilers if the it looks like
@@ -238,7 +267,7 @@ impl Build {
             make.env("TARGET_STRIP", normalize_make_path(&strip));
         }
 
-        let mut xcflags = vec!["-fPIC"];
+        let mut xcflags = Vec::new();
         if self.lua52compat {
             xcflags.push("-DLUAJIT_ENABLE_LUA52COMPAT");
         }
@@ -250,7 +279,12 @@ impl Build {
             xcflags.push("-DLUA_USE_APICHECK");
         }
 
+        // Pass `-fPIC` via `TARGET_CFLAGS` rather than `XCFLAGS` so it does not leak into
+        // `HOST_ACFLAGS` (which breaks MSVC-target host compilers such as Windows clang).
+        let target_cflags = append_flag(env::var("TARGET_CFLAGS").ok().as_deref(), "-fPIC");
+
         make.env("BUILDMODE", "static");
+        make.env("TARGET_CFLAGS", target_cflags);
         make.env("XCFLAGS", xcflags.join(" "));
         self.run_command(&mut make)
             .context(|| format!("Error running '{make:?}'"))?;
@@ -448,9 +482,25 @@ fn format_target_ar(raw: &OsStr) -> OsString {
     ar
 }
 
+fn append_flag(existing: Option<&str>, flag: &str) -> String {
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prev) if prev.split_whitespace().any(|tok| tok == flag) => prev.to_string(),
+        Some(prev) => format!("{prev} {flag}"),
+        None => flag.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_append_flag_preserves_existing_and_avoids_duplicates() {
+        assert_eq!(append_flag(None, "-fPIC"), "-fPIC");
+        assert_eq!(append_flag(Some("  "), "-fPIC"), "-fPIC");
+        assert_eq!(append_flag(Some("-O2"), "-fPIC"), "-O2 -fPIC");
+        assert_eq!(append_flag(Some("-O2 -fPIC"), "-fPIC"), "-O2 -fPIC");
+    }
 
     #[test]
     fn test_format_target_ar_appends_rcus_to_plain_binary() {
